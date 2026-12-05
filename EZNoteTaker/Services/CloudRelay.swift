@@ -118,6 +118,72 @@ enum CloudRelay {
         return .pending
     }
 
+    // MARK: Imports
+
+    /// A class prepared outside the app and placed in the relay repo's imports/ folder: a transcript
+    /// recorded with another app (new class), or study notes for an existing class (`lectureId`).
+    struct ImportPackage: Decodable {
+        struct Segment: Decodable { var start: Double; var text: String }
+        var id: String
+        var lectureId: String?
+        var date: Date
+        var title: String
+        var durationSeconds: Double?
+        var segments: [Segment]?
+        var analysis: LectureAnalysis
+    }
+
+    private static let importedKey = "relayImportedPackages"
+
+    /// Adds every package in imports/ that this phone hasn't added yet. Files stay in the repo as a backup.
+    /// Returns the titles of the classes that were added or updated.
+    static func importPackages(context: ModelContext) async -> [String] {
+        guard isConfigured,
+              let listing = try? await URLSession.shared.data(for: request("imports", method: "GET")),
+              (listing.1 as? HTTPURLResponse)?.statusCode == 200,
+              let entries = try? JSONSerialization.jsonObject(with: listing.0) as? [[String: Any]] else { return [] }
+
+        var done = Set(UserDefaults.standard.stringArray(forKey: importedKey) ?? [])
+        var added: [String] = []
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .iso8601
+
+        for entry in entries {
+            guard let name = entry["name"] as? String, name.hasSuffix(".json"), !done.contains(name),
+                  case let (data, _)? = try? await get(path: "imports/\(name)"),
+                  let package = try? decoder.decode(ImportPackage.self, from: data) else { continue }
+
+            let lectures = (try? context.fetch(FetchDescriptor<Lecture>())) ?? []
+            let lecture: Lecture
+            if let id = package.lectureId, let existing = lectures.first(where: { $0.id.uuidString == id }) {
+                lecture = existing
+            } else if package.lectureId != nil {
+                continue // that class isn't on this phone; try again later
+            } else {
+                lecture = Lecture(date: package.date, title: "", localeIdentifier: "en-US")
+                lecture.durationSeconds = package.durationSeconds ?? package.segments?.last?.start ?? 0
+                lecture.status = .transcribed
+                context.insert(lecture)
+                for s in package.segments ?? [] {
+                    let segment = TranscriptSegment(start: s.start, text: s.text)
+                    context.insert(segment)
+                    segment.lecture = lecture
+                }
+            }
+            if lecture.title.isEmpty { lecture.title = package.title }
+            package.analysis.apply(to: lecture, photoOrder: lecture.promptPhotoOrder, source: .claude, context: context)
+            lecture.claudeJob = .done
+            lecture.claudeJobError = nil
+            lecture.analysisVersion = ClaudeRelay.promptVersion
+            try? context.save()
+            done.insert(name)
+            UserDefaults.standard.set(Array(done), forKey: importedKey)
+            added.append(lecture.displayTitle)
+        }
+        return added
+    }
+
     // MARK: GitHub contents API
 
     private struct ContentResponse: Decodable {

@@ -169,6 +169,14 @@ final class AnalysisCenter {
 
     func startPolling(context: ModelContext) {
         checkRelay(context: context)
+        Task {
+            let added = await CloudRelay.importPackages(context: context)
+            guard !added.isEmpty else { return }
+            let all = (try? context.fetch(FetchDescriptor<Lecture>())) ?? []
+            ReferenceImages.fetchMissing(in: all, context: context)
+            toast = added.count == 1 ? "Added “\(added[0])”" : "Added \(added.count) classes from the relay"
+            Haptics.success()
+        }
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { _ in
             Task { @MainActor in AnalysisCenter.shared.checkRelay(context: context) }
